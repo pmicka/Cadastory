@@ -3,6 +3,12 @@ on:
   pull_request:
     paths:
       - 'supabase/functions/farm-watch-map-pins/**'
+      - 'supabase/functions/farm-watch-private/**'
+      - 'supabase/functions/farm-watch-environment/**'
+      - 'supabase/functions/farm-watch-regulatory/**'
+      - 'supabase/functions/farm-watch-land/**'
+      - 'supabase/functions/farm-watch-materialization/**'
+      - 'tests/farm-watch-browser-origins.test.ts'
       - 'supabase/migrations/*farm_watch_saved_areas_v1.sql'
       - 'tests/farm-watch-saved-areas.sql'
       - 'supabase/migrations/*farm_watch_area_field_details_v1.sql'
@@ -80,6 +86,9 @@ jobs:
           deno-version: v2.x
       - run: deno check --lock=supabase/functions/farm-watch-pin-photos/deno.lock supabase/functions/farm-watch-map-pins/index.ts supabase/functions/farm-watch-pin-photos/index.ts supabase/functions/farm-watch-gallery-uploads/index.ts
       - run: deno test --allow-read --lock=supabase/functions/farm-watch-pin-photos/deno.lock supabase/functions/farm-watch-pin-photos/handler.test.ts supabase/functions/farm-watch-pin-photos/image.test.ts supabase/functions/farm-watch-gallery-uploads/handler.test.ts supabase/functions/farm-watch-gallery-uploads/optimized-webp.test.ts supabase/functions/farm-watch-gallery-uploads/cleanup.test.ts supabase/functions/farm-watch-pin-photos/cleanup.test.ts supabase/functions/farm-watch-map-pins/handler.test.ts supabase/functions/farm-watch-private/handler.test.ts supabase/functions/_shared/farm-watch-presentation-policy.test.ts
+      - name: Farm Watch browser-origin compatibility
+        # The land entrypoint has existing terrain-statistics type errors. Exercise the real handler at runtime.
+        run: deno test --no-check --no-lock --allow-read --allow-env=SUPABASE_URL,SUPABASE_SERVICE_ROLE_KEY,SUPABASE_SECRET_KEYS tests/farm-watch-browser-origins.test.ts
       - name: Real PostGIS authorization and concurrent sessions
         run: |
           createdb -T template0 pins_test

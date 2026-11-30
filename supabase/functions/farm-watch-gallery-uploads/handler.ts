@@ -2,6 +2,7 @@ import { HOME_GALLERY_UPLOAD_BUCKET, cleanHomeGalleryUploads } from '../_shared/
 import { canonicalGalleryWebp } from './optimized-webp.ts'
 
 const ORIGINS = new Set(['https://pmicka.com','https://www.pmicka.com',
+  'https://wmwfarm.com',
   'http://127.0.0.1:8000','http://localhost:8000'])
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const PATH = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.webp$/
