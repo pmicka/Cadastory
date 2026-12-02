@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'supabase/functions/_shared/farm-watch-external-source-identity.ts'
+      - 'supabase/functions/_shared/farm-watch-provider-request*.ts'
       - 'supabase/functions/_shared/farm-watch-lidar-source.ts'
       - 'supabase/functions/_shared/farm-watch-leaf-off-contract.ts'
       - 'supabase/functions/_shared/farm-watch-tcc-contract.ts'
@@ -33,7 +34,7 @@ permissions:
   contents: read
 
 jobs:
-  source-identity:
+  deterministic-source-identity:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -62,8 +63,37 @@ jobs:
           deno check scripts/farm-watch-leaf-off-materialize.ts
           deno check scripts/farm-watch-terrain-materialize.ts
       - name: Check deterministic source identity contract
-        run: deno run --allow-read scripts/check-farm-watch-external-source-identities.ts
+        run: |
+          deno check scripts/check-farm-watch-external-source-identities.ts
+          deno run --allow-read scripts/check-farm-watch-external-source-identities.ts
+      - name: Check provider transport with synthetic responses
+        run: deno test supabase/functions/_shared/farm-watch-provider-request.test.ts
+
+  live-source-identity:
+    needs: deterministic-source-identity
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
       - name: Inspect BIGMAP checksum gateway
         run: deno run --allow-net --allow-read scripts/check-farm-watch-external-source-identities.ts --bigmap-diagnostic
       - name: Probe authoritative external sources
         run: deno run --allow-net --allow-read scripts/check-farm-watch-external-source-identities.ts --live
+
+  source-identity:
+    # Retain the pre-existing check context and its live failure semantics.
+    if: ${{ always() }}
+    needs: [deterministic-source-identity, live-source-identity]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require deterministic and live validation
+        env:
+          DETERMINISTIC: ${{ needs.deterministic-source-identity.result }}
+          LIVE: ${{ needs.live-source-identity.result }}
+        run: |
+          printf 'deterministic=%s live=%s\n' "$DETERMINISTIC" "$LIVE"
+          test "$DETERMINISTIC" = success && test "$LIVE" = success

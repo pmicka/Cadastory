@@ -1,4 +1,11 @@
 import {
+  createProviderRequest,
+  ProviderFailure,
+  providerHttpCategory,
+  type ProviderRequest,
+  type ProviderRequestOptions,
+} from './farm-watch-provider-request.ts'
+import {
   buildLidarSourceArtifact,
   sha256Hex,
 } from './farm-watch-lidar-source.ts'
@@ -44,10 +51,8 @@ export type FarmWatchExternalSourceObservation = {
   error?: string
 }
 
-const USER_AGENT = 'Cadastory-Farm-Watch-Source-Identity/1.0 (+https://pmicka.com)'
 const ARCGIS_ONLINE_ROOT = 'https://www.arcgis.com'
 const TCC_ARCGIS_ITEM_ID = '8f6ea42df79f4c4186239cbd42852f14'
-const SOURCE_TIMEOUT_MS = 20_000
 const SOLAR_DEM_IDENTITY_SUPPORT_METERS =
   FARM_WATCH_TERRAIN_FORM_PRODUCT.landscapeDomainMeters +
   FARM_WATCH_SOLAR_TERRAIN_PRODUCT.horizonSearchRadiusMeters +
@@ -136,81 +141,61 @@ function gridPoints(
   return out
 }
 
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit = {},
-  fetchImpl: typeof fetch = fetch,
-) {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), SOURCE_TIMEOUT_MS)
+async function providerJson(response: Response) {
   try {
-    return await fetchImpl(url, {
-      ...init,
-      signal: controller.signal,
-      headers: {
-        'user-agent': USER_AGENT,
-        ...(init.headers || {}),
-      },
-    })
-  } finally {
-    clearTimeout(timeout)
+    return await response.json()
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    throw new ProviderFailure('contract_violation', 'invalid_json')
   }
+}
+
+function checkedArcgisPayload(payload: any) {
+  if (payload?.error) {
+    const code = payload.error.code
+    throw new ProviderFailure('permanent_provider_failure',
+      Number.isInteger(code) ? 'arcgis_error_code=' + code : 'arcgis_error')
+  }
+  return payload
 }
 
 async function postFormJson(
   url: string,
   params: Record<string, string>,
-  fetchImpl: typeof fetch,
+  request: ProviderRequest,
+  operation: 'service_metadata' | 'catalog_query' | 'catalog_pagination' | 'sample_query',
   recheckField?: 'features' | 'samples',
 ) {
-  const body = new URLSearchParams(params)
-  const response = await fetchWithTimeout(url, {
+  const init = {
     method: 'POST',
     headers: {
       accept: 'application/json',
       'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
     },
-    body: body.toString(),
-  }, fetchImpl)
-  const text = await response.text()
-  if (!response.ok) throw new Error('source request returned ' + response.status)
-  let payload: any
-  try {
-    payload = JSON.parse(text)
-  } catch {
-    throw new Error('source request did not return JSON')
+    body: new URLSearchParams(params).toString(),
   }
-  if (recheckField && (
+  async function read(response: Response) {
+    return checkedArcgisPayload(await providerJson(response))
+  }
+  if (operation === 'service_metadata') return await request(url, init, operation, read)
+  if (!recheckField) return await request(url, init, operation, read, 3)
+
+  // Reserve the last of three possible attempts for the existing KY semantic recheck.
+  const payload = await request(url, init, operation, providerJson, 2)
+  if (
     (payload?.error?.code === 400 && /^invalid or missing input parameters/i.test(String(payload.error.message))) ||
     (payload?.exceededTransferLimit !== true &&
       Array.isArray(payload?.[recheckField]) && payload[recheckField].length === 0)
-  )) {
-    // The KY DEM has returned empty or missing-input responses to valid POSTs.
-    // Recheck the same form once with a fresh URL, keeping its geometry in the body.
+  ) {
     const recheck = new URLSearchParams({ f: params.f, _: crypto.randomUUID() })
-    return postFormJson(url + '?' + recheck, params, fetchImpl)
+    return await request(url + '?' + recheck, init, operation, read)
   }
-  if (payload?.error) throw new Error(String(payload.error?.message || 'source request failed'))
-  return payload
+  return checkedArcgisPayload(payload)
 }
 
-async function getJson(
-  url: string,
-  fetchImpl: typeof fetch,
-) {
-  const response = await fetchWithTimeout(url, {
-    headers: { accept: 'application/json' },
-  }, fetchImpl)
-  const text = await response.text()
-  if (!response.ok) throw new Error('source request returned ' + response.status)
-  try {
-    const payload = JSON.parse(text)
-    if (payload?.error) throw new Error(String(payload.error?.message || 'source request failed'))
-    return payload
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith('source request failed')) throw error
-    throw new Error('source request did not return JSON')
-  }
+async function getJson(url: string, request: ProviderRequest, operation: 'service_metadata' | 'item_discovery') {
+  return await request(url, { headers: { accept: 'application/json' } }, operation,
+    async (response) => checkedArcgisPayload(await providerJson(response)))
 }
 
 function serviceMetadataSubset(payload: any) {
@@ -247,12 +232,12 @@ function serviceMetadataSubset(payload: any) {
 
 async function serviceMetadata(
   serviceUrl: string,
-  fetchImpl: typeof fetch,
+  request: ProviderRequest,
 ) {
   try {
-    return await postFormJson(serviceUrl, { f: 'json' }, fetchImpl)
+    return await postFormJson(serviceUrl, { f: 'json' }, request, 'service_metadata')
   } catch {
-    return await getJson(serviceUrl + '?f=json', fetchImpl)
+    return await getJson(serviceUrl + '?f=json', request, 'service_metadata')
   }
 }
 
@@ -261,7 +246,7 @@ async function arcgisCatalog(
   bbox: [number, number, number, number] | null,
   where: string,
   outFields: string,
-  fetchImpl: typeof fetch,
+  request: ProviderRequest,
   recheckEmpty = false,
 ) {
   const baseParams: Record<string, string> = {
@@ -285,29 +270,33 @@ async function arcgisCatalog(
   while (true) {
     pageCount += 1
     if (pageCount > 100) {
-      throw new Error('bounded source catalog pagination exceeded page limit')
+      throw new ProviderFailure('incomplete_observation', 'bounded source catalog pagination exceeded page limit')
     }
     const queryUrl = serviceUrl.replace(/\/$/, '') + '/query'
     const params = { ...baseParams, resultOffset: String(resultOffset) }
-    const payload = await postFormJson(queryUrl, params, fetchImpl,
+    const operation = pageCount === 1 ? 'catalog_query' : 'catalog_pagination'
+    const payload = await postFormJson(queryUrl, params, request, operation,
       recheckEmpty && pageCount === 1 ? 'features' : undefined)
-    const pageRows = Array.isArray(payload?.features)
-      ? payload.features.map((feature: any) =>
-        stableValue(feature?.attributes || {})
-      )
-      : []
+    if (!Array.isArray(payload?.features)) {
+      throw new ProviderFailure('contract_violation', operation + ' missing features array')
+    }
+    const pageRows = payload.features.map((feature: any) => stableValue(feature?.attributes || {}))
+    if (pageCount > 1 && !pageRows.length) {
+      throw new ProviderFailure('incomplete_observation', 'catalog_pagination omitted a required continuation page')
+    }
     rows.push(...pageRows)
 
     if (payload?.exceededTransferLimit !== true) {
       if (pageRows.length >= Number(baseParams.resultRecordCount)) {
-        throw new Error(
+        throw new ProviderFailure(
+          'incomplete_observation',
           'bounded source catalog completeness is unproven at the page limit',
         )
       }
       break
     }
     if (!pageRows.length) {
-      throw new Error('bounded source catalog pagination stalled')
+      throw new ProviderFailure('incomplete_observation', 'bounded source catalog pagination stalled')
     }
     resultOffset += pageRows.length
   }
@@ -316,7 +305,7 @@ async function arcgisCatalog(
     String(row?.OBJECTID ?? row?.objectid ?? row?.Name ?? row?.name ?? '')
   )
   if (new Set(rowKeys).size !== rowKeys.length) {
-    throw new Error('bounded source catalog pagination returned duplicate records')
+    throw new ProviderFailure('incomplete_observation', 'bounded source catalog pagination returned duplicate records')
   }
 
   return {
@@ -339,7 +328,7 @@ async function arcgisSamples(
   bbox: [number, number, number, number],
   size: number,
   extra: Record<string, string>,
-  fetchImpl: typeof fetch,
+  request: ProviderRequest,
   recheckEmpty = false,
 ) {
   const points = gridPoints(bbox, size)
@@ -355,10 +344,14 @@ async function arcgisSamples(
       returnFirstValueOnly: 'true',
       ...extra,
     },
-    fetchImpl,
+    request,
+    'sample_query',
     recheckEmpty ? 'samples' : undefined,
   )
-  const samples = Array.isArray(payload?.samples) ? payload.samples : []
+  if (!Array.isArray(payload?.samples)) {
+    throw new ProviderFailure('contract_violation', 'sample_query missing samples array')
+  }
+  const samples = payload.samples
   const byIndex = new Map<number, any>()
   samples.forEach((sample: any, ordinal: number) => {
     const locationId = Number(sample?.locationId)
@@ -390,7 +383,7 @@ async function arcgisSamples(
 async function arcgisImageProbe(
   serviceUrl: string,
   bbox: [number, number, number, number],
-  fetchImpl: typeof fetch,
+  request: ProviderRequest,
 ) {
   const url = new URL(serviceUrl.replace(/\/$/, '') + '/exportImage')
   url.searchParams.set('bbox', bbox.join(','))
@@ -401,12 +394,10 @@ async function arcgisImageProbe(
   url.searchParams.set('format', 'png32')
   url.searchParams.set('interpolation', 'RSP_BilinearInterpolation')
   url.searchParams.set('f', 'image')
-  const response = await fetchWithTimeout(url.toString(), {
+  const bytes = new Uint8Array(await request(url.toString(), {
     headers: { accept: 'image/png,image/*' },
-  }, fetchImpl)
-  if (!response.ok) throw new Error('image probe returned ' + response.status)
-  const bytes = new Uint8Array(await response.arrayBuffer())
-  if (!bytes.byteLength) throw new Error('image probe returned an empty body')
+  }, 'asset_identity', (response) => response.arrayBuffer()))
+  if (!bytes.byteLength) throw new ProviderFailure('contract_violation', 'image probe returned an empty body')
   return {
     sha256: await sha256Hex(bytes),
     size_bytes: bytes.byteLength,
@@ -416,7 +407,7 @@ async function arcgisImageProbe(
 async function arcgisPortalItem(
   serviceUrl: string,
   service: any,
-  fetchImpl: typeof fetch,
+  request: ProviderRequest,
   fixedItemId: string | null = null,
   fallbackTitle: string | null = null,
   portalRoot: string = ARCGIS_ONLINE_ROOT,
@@ -427,7 +418,7 @@ async function arcgisPortalItem(
       const query = 'url:"' + serviceUrl + '"'
       const search = await getJson(
         portalRoot.replace(/\/$/, '') + '/sharing/rest/search?f=json&num=10&q=' + encodeURIComponent(query),
-        fetchImpl,
+        request, 'item_discovery',
       )
       const rows = Array.isArray(search?.results) ? search.results : []
       const exact = rows.find((row: any) => String(row?.url || '').replace(/\/$/, '') === serviceUrl.replace(/\/$/, ''))
@@ -440,7 +431,7 @@ async function arcgisPortalItem(
         const search = await getJson(
           portalRoot.replace(/\/$/, '') + '/sharing/rest/search?f=json&num=20&q=' +
             encodeURIComponent('title:"' + fallbackTitle + '"'),
-          fetchImpl,
+          request, 'item_discovery',
         )
         const rows = Array.isArray(search?.results) ? search.results : []
         const exact = rows.find((row: any) =>
@@ -457,7 +448,7 @@ async function arcgisPortalItem(
   try {
     const item = await getJson(
       portalRoot.replace(/\/$/, '') + '/sharing/rest/content/items/' + itemId + '?f=json',
-      fetchImpl,
+      request, 'item_discovery',
     )
     return stableValue({
       id: item?.id ?? itemId,
@@ -492,14 +483,14 @@ async function providerObservedArcgis(args: {
   expectedCatalogCount?: number | null
   requireSamples?: boolean
   minimumSampleCoverage?: number
-  fetchImpl: typeof fetch
+  request: ProviderRequest
 }) {
-  const service = await serviceMetadata(args.serviceUrl, args.fetchImpl).catch(() => null)
+  const service = await serviceMetadata(args.serviceUrl, args.request).catch(() => null)
   const metadata = service ? serviceMetadataSubset(service) : null
   const portalItem = await arcgisPortalItem(
     args.serviceUrl,
     service,
-    args.fetchImpl,
+    args.request,
     args.fixedItemId || null,
     args.portalSearchTitle || null,
     args.portalRoot || ARCGIS_ONLINE_ROOT,
@@ -516,7 +507,7 @@ async function providerObservedArcgis(args: {
         args.bbox,
         args.where || '1=1',
         args.outFields || '*',
-        args.fetchImpl,
+        args.request,
         args.key === 'external:kyfromabove-phase3-dem',
       )
       catalog = observedCatalog.rows
@@ -526,13 +517,14 @@ async function providerObservedArcgis(args: {
         complete: observedCatalog.complete,
       }
       if (args.requireCatalog && (catalog?.length ?? 0) === 0) {
-        throw new Error('bounded source catalog probe returned no records')
+        throw new ProviderFailure('incomplete_observation', 'bounded source catalog probe returned no records')
       }
       if (
         args.expectedCatalogCount != null &&
         catalog.length !== args.expectedCatalogCount
       ) {
-        throw new Error(
+        throw new ProviderFailure(
+          'incomplete_observation',
           'bounded source catalog selection returned ' +
           catalog.length + ' records; expected ' + args.expectedCatalogCount,
         )
@@ -548,7 +540,7 @@ async function providerObservedArcgis(args: {
         args.bbox,
         args.sampleGrid,
         args.sampleExtra || {},
-        args.fetchImpl,
+        args.request,
         args.key === 'external:kyfromabove-phase3-dem',
       )
       samples = observedSamples.rows
@@ -571,7 +563,8 @@ async function providerObservedArcgis(args: {
         args.requireSamples &&
         sampleCoverage < minimumSampleCoverage
       ) {
-        throw new Error(
+        throw new ProviderFailure(
+          'incomplete_observation',
           'bounded source sample coverage incomplete: returned ' +
           observedSamples.returned_count + ' of ' +
           observedSamples.requested_count +
@@ -583,10 +576,10 @@ async function providerObservedArcgis(args: {
     }
   }
   if (args.imageProbe && args.bbox) {
-    imageProbe = await arcgisImageProbe(args.serviceUrl, args.bbox, args.fetchImpl)
+    imageProbe = await arcgisImageProbe(args.serviceUrl, args.bbox, args.request)
   }
   if (!metadata && !portalItem && !catalog && !samples && !imageProbe) {
-    throw new Error('authoritative source observation is unavailable')
+    throw new ProviderFailure('incomplete_observation', 'authoritative source observation is unavailable')
   }
   const evidence = stableValue({
     strategy: 'arcgis-provider-observation-v1',
@@ -612,10 +605,21 @@ async function providerObservedArcgis(args: {
 async function resolveStacAndCopc(
   boundary: any,
   fetchImpl: typeof fetch,
+  request: ProviderRequest,
 ) {
   const expanded = expandBboxMeters(farmWatchGeometryBbox(boundary), 650)
   const probeBoundary = bboxPolygon(expanded)
-  const result = await buildLidarSourceArtifact(probeBoundary, fetchImpl)
+  const result = await buildLidarSourceArtifact(probeBoundary, fetchImpl).catch((error) => {
+    if (error instanceof ProviderFailure) throw error
+    if (error instanceof SyntaxError) throw new ProviderFailure('contract_violation', 'LiDAR STAC returned invalid JSON')
+    const message = error instanceof Error ? error.message : ''
+    if (/^LiDAR STAC (pagination|matched-count)/.test(message)) {
+      throw new ProviderFailure('incomplete_observation', 'LiDAR STAC catalog completeness could not be established')
+    }
+    const status = /^LiDAR STAC search returned (\d{3})$/.exec(message)
+    if (status) throw new ProviderFailure(providerHttpCategory(Number(status[1])), 'LiDAR STAC http_status=' + status[1])
+    throw error
+  })
   const phase3Collection = (result.artifact?.collections || [])
     .find((collection: any) => collection?.id === 'laz-phase3')
   const processingItems = (phase3Collection?.processing_items || [])
@@ -624,29 +628,25 @@ async function resolveStacAndCopc(
   const validators = []
   for (const item of processingItems) {
     const href = String(item.primary_asset_href)
-    const response = await fetchWithTimeout(href, { method: 'HEAD' }, fetchImpl)
-    if (!response.ok) throw new Error('COPC object validator returned ' + response.status)
+    const headers = await request(href, { method: 'HEAD' }, 'asset_identity', async (response) => response.headers)
     const row: any = {
       id: String(item.id || ''),
       asset_identity: String(item.primary_asset_identity || href.split('?')[0]),
-      etag: response.headers.get('etag'),
-      last_modified: response.headers.get('last-modified'),
-      content_length: response.headers.get('content-length'),
-      version_id: response.headers.get('x-amz-version-id'),
-      checksum_sha256: response.headers.get('x-amz-checksum-sha256'),
+      etag: headers.get('etag'),
+      last_modified: headers.get('last-modified'),
+      content_length: headers.get('content-length'),
+      version_id: headers.get('x-amz-version-id'),
+      checksum_sha256: headers.get('x-amz-checksum-sha256'),
     }
     if (!row.version_id && !row.checksum_sha256 && !row.etag) {
-      const range = await fetchWithTimeout(href, {
+      const range = await request(href, {
         headers: { range: 'bytes=0-65535', accept: 'application/octet-stream' },
-      }, fetchImpl)
-      if (!range.ok && range.status !== 206) {
-        throw new Error('COPC object has no strong validator and range probe failed')
-      }
-      row.range_probe_sha256 = await sha256Hex(new Uint8Array(await range.arrayBuffer()))
+      }, 'asset_identity', (response) => response.arrayBuffer())
+      row.range_probe_sha256 = await sha256Hex(new Uint8Array(range))
     }
     validators.push(stableValue(row))
   }
-  if (!processingItems.length) throw new Error('LiDAR source observation found no usable COPC assets')
+  if (!processingItems.length) throw new ProviderFailure('incomplete_observation', 'LiDAR source observation found no usable COPC assets')
   const stacEvidence = stableValue({
     strategy: 'stac-selected-item-snapshot-v2',
     expanded_bbox: expanded,
@@ -703,6 +703,7 @@ async function resolveOne(
   boundary: any,
   fetchImpl: typeof fetch,
   cache: Map<string, any>,
+  request: ProviderRequest,
 ): Promise<FarmWatchExternalSourceObservation> {
   const observedAt = new Date().toISOString()
   try {
@@ -712,7 +713,7 @@ async function resolveOne(
     ) {
       let pairPromise = cache.get('lidar')
       if (!pairPromise) {
-        pairPromise = resolveStacAndCopc(boundary, fetchImpl)
+        pairPromise = resolveStacAndCopc(boundary, fetchImpl, request)
         cache.set('lidar', pairPromise)
       }
       const pair = await pairPromise
@@ -739,7 +740,7 @@ async function resolveOne(
         requireCatalog: true,
         requireSamples: true,
         minimumSampleCoverage: 0.9,
-        fetchImpl,
+        request,
       })
       return { key, status: 'available', authoritative: true, observed_at: observedAt, ...source }
     }
@@ -759,7 +760,7 @@ async function resolveOne(
         requireCatalog: true,
         expectedCatalogCount: 1,
         requireSamples: true,
-        fetchImpl,
+        request,
       })
       return {
         key,
@@ -781,7 +782,7 @@ async function resolveOne(
         requireCatalog: true,
         requireSamples: true,
         minimumSampleCoverage: 0.9,
-        fetchImpl,
+        request,
       })
       return { key, status: 'available', authoritative: true, observed_at: observedAt, ...source }
     }
@@ -814,7 +815,7 @@ async function resolveOne(
           sampleExtra,
           requireCatalog: true,
           requireSamples: true,
-          fetchImpl,
+          request,
         }),
         providerObservedArcgis({
           key,
@@ -826,7 +827,7 @@ async function resolveOne(
           sampleExtra,
           requireCatalog: true,
           requireSamples: true,
-          fetchImpl,
+          request,
         }),
       ])
       const evidence = stableValue({
@@ -854,11 +855,9 @@ async function resolveOne(
     if (key === 'external:fia-bigmap-2018-species-biomass') {
       const codes = mastSpeciesCodes().slice().sort((a, b) => a - b)
       const gatewayUrl = 'https://data.fs.usda.gov/geodata/rastergateway/bigmap/'
-      const response = await fetchWithTimeout(gatewayUrl, {
+      const html = await request(gatewayUrl, {
         headers: { accept: 'text/html' },
-      }, fetchImpl)
-      if (!response.ok) throw new Error('BIGMAP Raster Gateway returned ' + response.status)
-      const html = await response.text()
+      }, 'asset_identity', (response) => response.text())
       const checksums = codes.map((spcd) => {
         const padded = String(spcd).padStart(4, '0')
         const pattern = new RegExp(
@@ -870,7 +869,7 @@ async function resolveOne(
           'i',
         )
         const match = pattern.exec(html) || reversePattern.exec(html)
-        if (!match) throw new Error('BIGMAP checksum unavailable for SPCD ' + padded)
+        if (!match) throw new ProviderFailure('incomplete_observation', 'BIGMAP checksum unavailable for SPCD ' + padded)
         return { spcd, sha256: match[1].toLowerCase() }
       })
       const evidence = stableValue({
@@ -900,7 +899,9 @@ async function resolveOne(
       resolution_status: 'provider_observation_failed',
       observed_at: observedAt,
       evidence: {},
-      error: error instanceof Error ? error.message : String(error),
+      error: error instanceof ProviderFailure
+        ? error.category + ' ' + error.message
+        : 'internal_failure unexpected source resolver error',
     }
   }
 }
@@ -911,8 +912,15 @@ export async function resolveFarmWatchExternalSourceIdentities(args: {
   fetchImpl?: typeof fetch
   requireAll?: boolean
   onTiming?: (key: string, durationMs: number) => void
+  providerRequest?: ProviderRequestOptions
 }) {
-  const fetchImpl = args.fetchImpl || fetch
+  const request = createProviderRequest(args.fetchImpl || fetch, args.providerRequest)
+  // Only the bounded CI probe wraps the existing STAC dependency. Its
+  // pagination and consumption rules remain owned by the LiDAR source reader.
+  const fetchImpl: typeof fetch = args.providerRequest?.signal
+    ? (input, init) => request(String(input), init || {}, 'item_discovery', async (response) =>
+      new Response(await response.arrayBuffer(), { headers: response.headers, status: response.status }))
+    : args.fetchImpl || fetch
   const requestedKeys = [...new Set(args.dependencyKeys.map(String))]
   const unknownKeys = requestedKeys.filter((value) =>
     !(FARM_WATCH_EXTERNAL_DEPENDENCY_KEYS as readonly string[]).includes(value)
@@ -931,7 +939,7 @@ export async function resolveFarmWatchExternalSourceIdentities(args: {
   const observations = await Promise.all(
     keys.map(async (key) => {
       const started = performance.now()
-      try { return await resolveOne(key, args.boundary, fetchImpl, cache) }
+      try { return await resolveOne(key, args.boundary, fetchImpl, cache, request) }
       finally { args.onTiming?.(key, performance.now() - started) }
     }),
   )
