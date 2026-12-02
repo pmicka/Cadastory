@@ -122,6 +122,7 @@ const admin = createClient(SUPABASE_URL, SERVICE_KEY, {
 const ALLOWED_ORIGINS = new Set([
   'https://pmicka.com',
   'https://www.pmicka.com',
+  'https://wmwfarm.com',
   'http://127.0.0.1:8000',
   'http://localhost:8000',
 ])

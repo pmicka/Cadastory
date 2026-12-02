@@ -6,7 +6,7 @@ const PHOTO='33333333-3333-3333-3333-333333333333'
 const path=(id:string)=>PROPERTY+'/'+id+'.webp'
 const assert=(ok:unknown,message='assertion failed')=>{if(!ok)throw Error(message)}
 
-function fixture(options:any={}) {
+function fixtureForOrigin(origin: string, options:any={}) {
   const calls:any[]=[],storage:any[]=[]
   const blob=new Blob([new Uint8Array([82,73,70,70])],{type:'image/webp'})
   const admin={
@@ -43,14 +43,20 @@ function fixture(options:any={}) {
   const request=(method='GET',body?:BodyInit,query='',token='valid',type='image/webp')=>
     handler(new Request('https://test.invalid/?property=one'+query,{
       method,
-      headers:{authorization:'Bearer '+token,origin:'https://pmicka.com',
+      headers:{authorization:'Bearer '+token,origin,
         ...(type?{'content-type':type}:{})},
       ...(body===undefined?{}:{body}),
     }))
   return {calls,storage,request,handler}
 }
 
-Deno.test('only a verified caller can list or read staged media; no Storage until RPC authorizes',async()=>{
+function testForProductionOrigins(name: string, run: (fixture: (options?: any) => ReturnType<typeof fixtureForOrigin>) => Promise<void>) {
+  for (const origin of ['https://pmicka.com', 'https://www.pmicka.com', 'https://wmwfarm.com']) {
+    Deno.test(`${name} [${origin}]`, () => run(options => fixtureForOrigin(origin, options)))
+  }
+}
+
+testForProductionOrigins('only a verified caller can list or read staged media; no Storage until RPC authorizes',async(fixture)=>{
   const f=fixture()
   assert((await f.request()).status===200)
   assert(!f.storage.length)
@@ -70,7 +76,7 @@ Deno.test('only a verified caller can list or read staged media; no Storage unti
   assert((await f.request('GET',undefined,'&other=1')).status===400)
 })
 
-Deno.test('upload checks owner role/revision before decoding, optimizes and attaches with private Storage',async()=>{
+testForProductionOrigins('upload checks owner role/revision before decoding, optimizes and attaches with private Storage',async(fixture)=>{
   const f=fixture()
   const response=await f.request('POST',new Uint8Array([1,2,3]),'&revision=1')
   assert(response.status===201)
@@ -108,7 +114,7 @@ Deno.test('upload checks owner role/revision before decoding, optimizes and atta
   assert(!wrongPath.storage.length)
 })
 
-Deno.test('finalization conflict queues cleanup; deletion requires revision and cannot accept body/path',async()=>{
+testForProductionOrigins('finalization conflict queues cleanup; deletion requires revision and cannot accept body/path',async(fixture)=>{
   const failed=fixture({conflict:true})
   assert((await failed.request('POST',new Uint8Array([1]),'&revision=1')).status===409)
   assert(failed.storage.some(x=>x.name==='farm_watch_home_gallery_upload_cleanup_v1'&&x.args.p_queue_path))
@@ -118,6 +124,9 @@ Deno.test('finalization conflict queues cleanup; deletion requires revision and 
   assert(f.storage.some(x=>x.name==='farm_watch_home_gallery_upload_cleanup_v1'))
   assert((await f.request('DELETE','{}','&photo='+PHOTO+'&revision=1')).status===400)
   assert((await f.request('DELETE',undefined,'&revision=1')).status===400)
+  const denied=fixture({denied:'42501'})
+  assert((await denied.request('DELETE',undefined,'&photo='+PHOTO+'&revision=1')).status===404)
+  assert(!denied.storage.length)
   assert((await f.request('OPTIONS')).status===204)
   assert((await f.handler(new Request('https://test.invalid'))).status===404)
   const otherOrigin=new Request('https://test.invalid/?property=one',{

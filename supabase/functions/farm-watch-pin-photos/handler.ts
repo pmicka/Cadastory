@@ -1,5 +1,5 @@
 import { PHOTO_BUCKET, cleanPinPhotos } from '../_shared/farm-watch-pin-photo-storage.ts'
-const ORIGINS=new Set(['https://pmicka.com','https://www.pmicka.com','http://127.0.0.1:8000','http://localhost:8000'])
+const ORIGINS=new Set(['https://pmicka.com','https://www.pmicka.com','https://wmwfarm.com','http://127.0.0.1:8000','http://localhost:8000'])
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export type ProcessedPhoto={bytes:Uint8Array;width:number;height:number}
 export function createPinPhotosHandler(clientForToken:(token:string)=>any,adminForStorage:()=>any,processImage:(bytes:Uint8Array)=>Promise<ProcessedPhoto>) {
