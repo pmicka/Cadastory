@@ -1,6 +1,8 @@
+import { createProviderRequest } from '../supabase/functions/_shared/farm-watch-provider-request.ts'
 import {
   appendFarmWatchExternalIdentitySignature,
   FARM_WATCH_EXTERNAL_DEPENDENCY_KEYS,
+  type FarmWatchExternalSourceObservation,
   farmWatchExternalIdentityOverrides,
   farmWatchExternalIdentitySignatureKey,
   resolveFarmWatchExternalSourceIdentities,
@@ -230,6 +232,8 @@ assert(
 function arcgisMock(args: {
   incompleteSamples?: boolean
   paginatedCatalog?: boolean
+  missingContinuation?: boolean
+  sampleCount?: number
 } = {}): typeof fetch {
   return async (input, init) => {
     const url = String(input)
@@ -253,7 +257,7 @@ function arcgisMock(args: {
       const first = offset === 0
       return new Response(JSON.stringify({
         exceededTransferLimit: Boolean(args.paginatedCatalog && first),
-        features: [{
+        features: args.missingContinuation && !first ? [] : [{
           attributes: {
             OBJECTID: first ? 1 : 2,
             Name: first ? 'first' : 'second',
@@ -265,7 +269,7 @@ function arcgisMock(args: {
       const params = new URLSearchParams(String(init?.body || ''))
       const geometry = JSON.parse(String(params.get('geometry') || '{}'))
       const points = Array.isArray(geometry?.points) ? geometry.points : []
-      const count = args.incompleteSamples ? Math.min(1, points.length) : points.length
+      const count = args.sampleCount ?? (args.incompleteSamples ? Math.min(1, points.length) : points.length)
       return new Response(JSON.stringify({
         samples: Array.from({ length: count }, (_, index) => ({
           locationId: index,
@@ -455,15 +459,112 @@ assert(
   'solar DEM/3DEP identity support is not derived from the consumed support extent',
 )
 
+function checkObservation(
+  rows: FarmWatchExternalSourceObservation[],
+  keys: readonly string[],
+  stage: 'first' | 'second',
+  previous?: Map<string, string>,
+) {
+  const failures: string[] = []
+  const identities = new Map<string, string>()
+  for (const key of keys) {
+    const matches = rows.filter((row) => row.key === key)
+    if (matches.length !== 1) {
+      failures.push(key + '=internal_failure unexpected dependency cardinality')
+      continue
+    }
+    const [row] = matches
+    if (row.status !== 'available') {
+      failures.push(key + '=' + (row.error || 'incomplete_observation'))
+    } else if (!row.authoritative || row.resolution_status === 'contract_only' ||
+      !row.identity_sha256 || !/^[0-9a-f]{64}$/.test(row.identity_sha256)) {
+      failures.push(key + '=contract_violation invalid authoritative identity')
+    } else {
+      identities.set(key, row.identity_sha256)
+      if (previous && previous.get(key) !== row.identity_sha256) {
+        failures.push(key + '=identity_instability authoritative hash changed between observations')
+      }
+    }
+  }
+  if (rows.some((row) => !keys.includes(row.key))) failures.push('internal_failure unexpected dependency')
+  assert(!failures.length, 'observation=' + stage + ' ' + failures.join('; '))
+  return identities
+}
+
+const usgsKey = 'external:usgs-3dep-dynamic'
+const fixtureRetry = { retry: true, random: () => 0, sleep: async () => {} }
+const observeUsgs = (fetchImpl: typeof fetch) => resolveFarmWatchExternalSourceIdentities({
+  boundary: testBoundary,
+  dependencyKeys: [usgsKey],
+  fetchImpl,
+  requireAll: false,
+  providerRequest: fixtureRetry,
+})
+const initialUsgs = await observeUsgs(arcgisMock({ paginatedCatalog: true, sampleCount: 23 }))
+const initialUsgsIdentities = checkObservation(initialUsgs, [usgsKey], 'first')
+const mockUsgs = arcgisMock({ paginatedCatalog: true, sampleCount: 23 })
+const paginationBodies: string[] = []
+const recoveredUsgs = await observeUsgs(async (input, init) => {
+  const body = String(init?.body)
+  if (String(input).endsWith('/query') && new URLSearchParams(body).get('resultOffset') === '1') {
+    paginationBodies.push(body)
+    if (paginationBodies.length === 1) return new Response(null, { status: 504 })
+  }
+  return mockUsgs(input, init)
+})
+checkObservation(recoveredUsgs, [usgsKey], 'second', initialUsgsIdentities)
+assert(paginationBodies.length === 2 && paginationBodies[0] === paginationBodies[1], 'retry changed the catalog page or extent')
+
+for (const [name, mock, expected] of [
+  ['catalog page', arcgisMock({ paginatedCatalog: true, missingContinuation: true }), 'catalog_pagination'],
+  ['sample coverage', arcgisMock({ sampleCount: 22 }), 'sample coverage incomplete'],
+  ['malformed JSON', (async (input, init) => String(input).endsWith('/getSamples')
+    ? new Response('{broken') : await mockUsgs(input, init)) as typeof fetch, 'contract_violation'],
+  ['exhaustion', (async (input, init) => String(input).endsWith('/getSamples')
+    ? new Response(null, { status: 504 }) : await mockUsgs(input, init)) as typeof fetch, 'retry_budget_exhausted=true'],
+] as const) {
+  const rows = await observeUsgs(mock)
+  assert(rows[0].status === 'unavailable' && !rows[0].identity_sha256, name + ' yielded an identity')
+  let message = ''
+  try { checkObservation(rows, [usgsKey], 'second', initialUsgsIdentities) }
+  catch (error) { message = String(error) }
+  assert(message.includes('observation=second') && message.includes(usgsKey) && message.includes(expected),
+    name + ' lost the second-observation diagnostic')
+}
+
+const changedUsgs = await observeUsgs(arcgisMock({ paginatedCatalog: true, sampleCount: 25 }))
+let unstable = false
+try { checkObservation(changedUsgs, [usgsKey], 'second', initialUsgsIdentities) }
+catch (error) { unstable = String(error).includes('identity_instability') }
+assert(unstable, 'different authoritative identities must fail stability validation')
+
+const kyRequests: { url: string; body: string }[] = []
+const kyMock = arcgisMock()
+const retriedKy = await resolveFarmWatchExternalSourceIdentities({
+  boundary: testBoundary,
+  dependencyKeys: ['external:kyfromabove-phase3-dem'],
+  providerRequest: fixtureRetry,
+  fetchImpl: async (input, init) => {
+    const url = new URL(String(input))
+    if (!url.pathname.endsWith('/query')) return kyMock(input, init)
+    kyRequests.push({ url: url.toString(), body: String(init?.body) })
+    if (kyRequests.length === 1) return new Response(null, { status: 503 })
+    if (!url.searchParams.has('_')) return Response.json({ features: [] })
+    return kyMock(url.origin + url.pathname, init)
+  },
+})
+assert(kyRequests.length === 3 && kyRequests.every((row) => row.body === kyRequests[0].body) &&
+  kyRequests[0].url === kyRequests[1].url && kyRequests[1].url !== kyRequests[2].url &&
+  retriedKy[0].identity_sha256 === observedCatalog[0].identity_sha256,
+  'KY transport and semantic recovery changed identity or exceeded their coordinated attempt budget')
+
 if (Deno.args.includes('--bigmap-diagnostic')) {
   const url = 'https://data.fs.usda.gov/geodata/rastergateway/bigmap/'
-  const response = await fetch(url)
-  const html = await response.text()
-  console.log('BIGMAP_GATEWAY_STATUS=' + response.status)
-  for (const code of ['0400','0802','0833']) {
-    const index = html.indexOf(code)
-    console.log('BIGMAP_GATEWAY_SNIPPET_' + code + '=' +
-      (index >= 0 ? html.slice(Math.max(0, index - 500), index + 1500) : 'NOT_FOUND'))
+  const html = await createProviderRequest(fetch)(url, { headers: { accept: 'text/html' } },
+    'asset_identity', (response) => response.text())
+  for (const code of ['0400', '0802', '0833']) {
+    const published = new RegExp('data\\.spcd=["\']' + code + '["\']', 'i').test(html)
+    console.log('BIGMAP_GATEWAY_SPCD_' + code + '=' + (published ? 'FOUND' : 'NOT_FOUND'))
   }
 }
 
@@ -481,47 +582,31 @@ if (Deno.args.includes('--live')) {
     ]],
   }
 
-  const first = await resolveFarmWatchExternalSourceIdentities({
-    boundary,
-    dependencyKeys: [...FARM_WATCH_EXTERNAL_DEPENDENCY_KEYS],
-    requireAll: false,
-  })
-  const unavailable = first.filter((row) => row.status !== 'available')
-  if (unavailable.length) {
-    throw new Error(
-      'live external identity resolution failed: ' +
-      unavailable.map((row) => row.key + '=' + (row.error || row.status)).join('; '),
-    )
-  }
-  for (const row of first) {
-    assert(row.authoritative === true, row.key + ' did not resolve authoritatively')
-    assert(
-      /^[0-9a-f]{64}$/.test(String(row.identity_sha256 || '')),
-      row.key + ' returned an invalid identity',
-    )
-    assert(
-      row.resolution_status !== 'contract_only',
-      row.key + ' unexpectedly fell back to contract-only identity',
-    )
+  const keys = FARM_WATCH_EXTERNAL_DEPENDENCY_KEYS
+  async function observe(stage: 'first' | 'second') {
+    const controller = new AbortController()
+    try {
+      return await resolveFarmWatchExternalSourceIdentities({
+        boundary,
+        dependencyKeys: [...keys],
+        requireAll: false,
+        providerRequest: {
+          retry: true,
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]),
+          onRetry: (diagnostic) => console.warn('observation=' + stage + ' ' + diagnostic),
+        },
+      })
+    } finally {
+      controller.abort()
+    }
   }
 
-  // A second bounded observation must be stable when providers did not change
-  // between the two probes. observed_at is intentionally excluded from identity.
-  const second = await resolveFarmWatchExternalSourceIdentities({
-    boundary,
-    dependencyKeys: [...FARM_WATCH_EXTERNAL_DEPENDENCY_KEYS],
-    requireAll: false,
-  })
-  const firstByKey = new Map(first.map((row) => [row.key, row]))
-  for (const row of second) {
-    const before = firstByKey.get(row.key)
-    assert(before, 'second observation returned an unexpected source: ' + row.key)
-    assert(row.status === 'available', 'second observation unavailable: ' + row.key)
-    assert(
-      row.identity_sha256 === before.identity_sha256,
-      row.key + ' provider identity changed between immediate probes',
-    )
-  }
+  const first = await observe('first')
+  const firstIdentities = checkObservation(first, keys, 'first')
+  // Start fresh after a short pause. No result or provider cache crosses observations.
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  const second = await observe('second')
+  checkObservation(second, keys, 'second', firstIdentities)
 
   console.log(JSON.stringify({
     status: 'passed',
